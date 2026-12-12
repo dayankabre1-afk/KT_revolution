@@ -44,3 +44,13 @@ Il faut un hébergeur qui garde un disque persistant (la base et les photos y so
 Dépôt GitHub privé, puis Render > New > Blueprint > ton dépôt (le fichier `render.yaml` fait le reste).
 Render demande `ADMIN_PASSWORD`. Sans disque (offre gratuite), les données sont effacées à chaque redémarrage :
 à réserver à la démonstration. Le site se met en veille après 15 minutes sans visite.
+
+## Promotion (prix barré)
+Dans /admin > « Mes 2 articles » : mets le prix actuel et, dans « Ancien prix barré », l'ancien prix (0 = aucune promo).
+Le site affiche l'ancien prix barré, le nouveau prix et un badge « −17% » automatique. Le texte du bandeau
+du haut se change au même endroit (« Annonce en haut du site »).
+
+## Stock
+Dans /admin > « Mes 2 articles », le champ « Quantité disponible » s'affiche sous chaque article sur le site.
+Il diminue tout seul à chaque commande, remonte si tu passes une commande en « annulée », et à 0 l'article
+affiche « Épuisé » et ne peut plus être commandé.

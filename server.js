@@ -54,7 +54,8 @@ const needUser = (req, res, next) => {
   catch { res.status(401).json({ error: 'Connecte-toi pour continuer.' }); }
 };
 
-app.get('/api/config', (q, r) => r.json(CONFIG));
+const DEFAULT_ANN = 'Paiement à la livraison';
+app.get('/api/config', (q, r) => r.json({ ...CONFIG, announcement: setting('announcement') || DEFAULT_ANN }));
 
 app.post('/api/register', limit('r', 10, 3600e3), (req, res) => {
   const b = req.body || {}, first = clean(b.first_name, 50), last = clean(b.last_name, 50), phone = clean(b.phone, 25),
@@ -81,7 +82,7 @@ app.put('/api/me', needUser, (req, res) => {
 });
 
 // ---------- Articles et commandes ----------
-app.get('/api/products', (q, r) => r.json(db.prepare('SELECT id, name, description, price, image FROM products ORDER BY id').all()));
+app.get('/api/products', (q, r) => r.json(db.prepare('SELECT id, name, description, price, old_price, stock, image FROM products ORDER BY id').all()));
 
 const withItems = (rows) => { const it = db.prepare('SELECT name, unit_price, quantity FROM order_items WHERE order_id = ?'); return rows.map((o) => ({ ...o, items: it.all(o.id) })); };
 app.get('/api/orders/mine', needUser, (req, res) =>
@@ -94,6 +95,7 @@ app.post('/api/orders', needUser, limit('o', 15, 3600e3), (req, res) => {
   for (const it of Array.isArray(b.items) ? b.items : []) {
     const p = db.prepare('SELECT * FROM products WHERE id = ?').get(Number(it.id)), qty = Math.floor(Number(it.qty));
     if (!p || p.price <= 0 || !(qty >= 1 && qty <= 99)) return res.status(400).json({ error: 'Panier invalide.' });
+    if (p.stock < qty) return res.status(400).json({ error: p.stock > 0 ? `Il ne reste que ${p.stock} « ${p.name} ».` : `« ${p.name} » est épuisé.` });
     lines.push({ p, qty });
   }
   if (!lines.length) return res.status(400).json({ error: 'Ton panier est vide.' });
@@ -104,11 +106,12 @@ app.post('/api/orders', needUser, limit('o', 15, 3600e3), (req, res) => {
     id = Number(db.prepare('INSERT INTO orders (user_id, customer_name, phone, city, address, note, total) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(u.id, name, u.phone, city, address, note, total).lastInsertRowid);
     const add = db.prepare('INSERT INTO order_items (order_id, product_id, name, unit_price, quantity) VALUES (?, ?, ?, ?, ?)');
-    lines.forEach((l) => add.run(id, l.p.id, l.p.name, l.p.price, l.qty));
+    const take = db.prepare('UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?');
+    lines.forEach((l) => { add.run(id, l.p.id, l.p.name, l.p.price, l.qty); if (take.run(l.qty, l.p.id, l.qty).changes === 0) throw new Error('stock'); });
     db.exec('COMMIT');
   } catch (e) {
     db.exec('ROLLBACK'); console.error('Commande :', e.message);
-    return res.status(500).json({ error: 'Commande impossible pour le moment.' });
+    return e.message === 'stock' ? res.status(409).json({ error: 'Stock insuffisant, actualise la page.' }) : res.status(500).json({ error: 'Commande impossible pour le moment.' });
   }
   notifyOwner(`🛒 Nouvelle commande n°${id}\n${name} · ${u.phone}\n${city} — ${address}${note ? '\nNote : ' + note : ''}\n` +
     lines.map((l) => `• ${l.p.name} × ${l.qty}`).join('\n') + `\nTotal : ${total} ${CONFIG.currency} (paiement à la livraison)`);
@@ -143,14 +146,25 @@ app.get('/api/admin/orders', admin, (q, r) => r.json(withItems(db.prepare('SELEC
 app.patch('/api/admin/orders/:id', admin, (req, res) => {
   const s = req.body?.status;
   if (!['nouvelle', 'confirmée', 'livrée', 'annulée'].includes(s)) return res.status(400).json({ error: 'Statut invalide.' });
-  db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(s, Number(req.params.id));
+  const id = Number(req.params.id), o = db.prepare('SELECT status FROM orders WHERE id = ?').get(id);
+  if (!o) return res.status(404).json({ error: 'Commande introuvable.' });
+  if ((o.status === 'annulée') !== (s === 'annulée')) {
+    const sign = s === 'annulée' ? 1 : -1;
+    for (const it of db.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?').all(id))
+      db.prepare('UPDATE products SET stock = MAX(0, stock + ?) WHERE id = ?').run(sign * it.quantity, it.product_id);
+  }
+  db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(s, id);
   res.json({ ok: true });
 });
 app.put('/api/admin/products/:id', admin, (req, res) => {
   const id = Number(req.params.id), b = req.body || {}, p = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
   if (!p) return res.status(404).json({ error: 'Article introuvable.' });
   const name = clean(b.name, 80), desc = clean(b.description, 300), price = Math.round(Number(b.price));
-  if (!name || !(price >= 0 && price <= 1e7)) return res.status(400).json({ error: 'Nom ou prix invalide.' });
+  let oldPrice = Math.round(Number(b.old_price || 0));
+  if (!name || !(price >= 0 && price <= 1e7) || !(oldPrice >= 0 && oldPrice <= 1e7)) return res.status(400).json({ error: 'Nom ou prix invalide.' });
+  const stock = b.stock === undefined ? p.stock : Math.round(Number(b.stock));
+  if (!(stock >= 0 && stock <= 100000)) return res.status(400).json({ error: 'Quantité disponible invalide.' });
+  if (oldPrice <= price) oldPrice = 0; // un prix barré doit être plus élevé que le prix actuel
   let image = p.image;
   if (b.image) {
     const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(b.image);
@@ -162,8 +176,15 @@ app.put('/api/admin/products/:id', admin, (req, res) => {
     if (p.image.startsWith('/uploads/')) fs.rm(path.join(UP, path.basename(p.image)), () => {});
     image = '/uploads/' + file;
   }
-  db.prepare('UPDATE products SET name = ?, description = ?, price = ?, image = ? WHERE id = ?').run(name, desc, price, image, id);
+  db.prepare('UPDATE products SET name = ?, description = ?, price = ?, old_price = ?, stock = ?, image = ? WHERE id = ?').run(name, desc, price, oldPrice, stock, image, id);
   res.json({ ok: true, image });
+});
+
+app.put('/api/admin/announcement', admin, (req, res) => {
+  const t = clean(req.body?.text, 160);
+  if (t) db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('announcement', t);
+  else db.prepare("DELETE FROM settings WHERE key = 'announcement'").run();
+  res.json({ ok: true, text: t || DEFAULT_ANN });
 });
 
 const port = process.env.PORT || 3000;
